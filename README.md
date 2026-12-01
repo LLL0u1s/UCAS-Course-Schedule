@@ -17,6 +17,7 @@
 - **课程变动智能识别与私密推送**：自动将同课程在同日或 ±7 天内的删增配对为字段级变更（例如「教室变更」「教师变更」「调课改时间」），支持通过 **Bark（iOS）**、**ntfy** 或自定义 **Webhook** 实时推送提醒。
 - **防误清空保护**：若教务接口临时异常返回 0 门课程，自动拦截发布并保留线上旧课表，避免日历被意外清空。
 - **双托管模式 + 隐私保护**：同时支持 **GitHub Pages** 与 **GitHub Secret Gist**；在公开仓库运行时自动脱敏日志并加密历史快照分支。
+- **模板自动更新 + 60 天防暂停保活**：无需配置额外 Token——每日课表同步时自动加载模板最新代码，每周自动同步仓库代码文件并通过单测校验；若连续 45 天无新提交自动推送轻量保活提交并刷新定时任务，避免 GitHub 60 天无活动自动停用 `schedule`。
 
 ---
 
@@ -210,6 +211,8 @@ openssl rand -hex 16
 | `SCHEDULE_START_DATE` | 空（动态滚动窗口） | 强制固定查询开始日期（`YYYY-MM-DD`），留空则使用 `今天 - 30 天` |
 | `SCHEDULE_END_DATE` | 空（动态滚动窗口） | 强制固定查询结束日期（`YYYY-MM-DD`），留空则使用 `今天 + 180 天` |
 | `GIST_FILENAME` | `course.ics` | Secret Gist 模式下的文件名 |
+| `TEMPLATE_REF` | `main`（上游模板最新版） | 控制自动同步与运行时拉取的上游版本：留空默认追踪 `main`；填入版本标签（如 `v1.0.0`）可锁定版本；填入 `self` 则完全使用当前仓库本地代码、不拉取上游 |
+| `AUTO_SYNC_TEMPLATE` | `true`（开启） | 是否启用每周自动同步模板文件与 60 天保活工作流（`Sync Template & Keepalive`），设为 `false` 可关闭 |
 
 ### 2. 课程变动实时推送（可选 Secrets）
 
@@ -260,9 +263,9 @@ GitHub 默认禁用 Fork 仓库的定时工作流。请进入你仓库的 **`Act
 </details>
 
 <details>
-<summary><strong>2. 为什么运行两个月后定时任务自动暂停了？</strong></summary>
+<summary><strong>2. 运行超过两个月后定时任务会自动暂停吗？</strong></summary>
 
-GitHub 平台规定：若一个仓库的默认分支连续 **60 天**没有任何新提交，系统会自动停用 `schedule` 定时任务并发邮件通知。收到邮件后点开 Actions 页面点击 **`Enable workflow`** 重新开启即可。
+GitHub 平台默认规定：若仓库默认分支连续 **60 天**无任何新提交，系统会自动停用 `schedule` 定时任务。本模板已内置 **`Sync Template & Keepalive`** 工作流（零额外配置），每周自动同步上游代码并在超过 45 天无提交时自动推送保活提交、刷新定时任务，避免被自动停用。如果你使用了早期版本或手动关闭了 `AUTO_SYNC_TEMPLATE`，在收到停用邮件后进入 Actions 页面点击 **`Enable workflow`** 重新开启即可。
 </details>
 
 <details>

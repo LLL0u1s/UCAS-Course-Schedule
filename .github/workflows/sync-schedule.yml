@@ -97,6 +97,29 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         uses: actions/checkout@v4
 
+      - name: Overlay latest template runtime code
+        if: steps.check.outputs.ready == 'true' && github.repository != 'LLL0u1s/UCAS-Course-Schedule' && vars.TEMPLATE_REF != 'self'
+        env:
+          TEMPLATE_REPO: "https://github.com/LLL0u1s/UCAS-Course-Schedule.git"
+          TEMPLATE_REF: ${{ vars.TEMPLATE_REF || 'main' }}
+        run: |
+          rm -rf /tmp/upstream-template
+          mkdir -p /tmp/upstream-template
+          if git -C /tmp/upstream-template init -q \
+            && git -C /tmp/upstream-template fetch --depth=1 "$TEMPLATE_REPO" "$TEMPLATE_REF" \
+            && git -C /tmp/upstream-template checkout -q FETCH_HEAD; then
+            UPSTREAM_SHA=$(git -C /tmp/upstream-template rev-parse --short HEAD)
+            if [ -d /tmp/upstream-template/src ]; then
+              rsync -a --delete /tmp/upstream-template/src/ src/
+            fi
+            if [ -f /tmp/upstream-template/requirements.txt ]; then
+              cp /tmp/upstream-template/requirements.txt requirements.txt
+            fi
+            echo "已加载模板仓库最新运行代码（${TEMPLATE_REF} @ ${UPSTREAM_SHA}）。"
+          else
+            echo "警告：拉取上游模板代码失败，自动回退使用当前仓库本地代码。" >&2
+          fi
+
       - name: Set up Python
         if: steps.check.outputs.ready == 'true'
         uses: actions/setup-python@v5

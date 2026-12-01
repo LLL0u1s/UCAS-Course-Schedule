@@ -1,0 +1,144 @@
+name: Sync Template & Keepalive
+
+on:
+  schedule:
+    # 每周一北京时间 00:00（UTC 周日 16:00）自动同步上游模板代码并保活定时任务
+    - cron: "0 16 * * 0"
+  workflow_dispatch:
+    inputs:
+      force_keepalive:
+        description: "即使距上次提交不足 45 天，也强制推送一次保活提交"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: "ucas-course-schedule-template-sync"
+  cancel-in-progress: false
+
+jobs:
+  sync-template:
+    if: github.repository != 'LLL0u1s/UCAS-Course-Schedule' && vars.AUTO_SYNC_TEMPLATE != 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Sync non-workflow files from upstream template
+        id: sync
+        if: vars.TEMPLATE_REF != 'self'
+        env:
+          TEMPLATE_REPO: "https://github.com/LLL0u1s/UCAS-Course-Schedule.git"
+          TEMPLATE_REF: ${{ vars.TEMPLATE_REF || 'main' }}
+        run: |
+          rm -rf /tmp/upstream-template
+          mkdir -p /tmp/upstream-template
+          git -C /tmp/upstream-template init -q
+          git -C /tmp/upstream-template fetch --depth=1 "$TEMPLATE_REPO" "$TEMPLATE_REF"
+          git -C /tmp/upstream-template checkout -q FETCH_HEAD
+
+          UPSTREAM_SHA=$(git -C /tmp/upstream-template rev-parse --short HEAD)
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+          if [ -d /tmp/upstream-template/src ]; then
+            rsync -a --delete /tmp/upstream-template/src/ src/
+          fi
+          if [ -d /tmp/upstream-template/tests ]; then
+            rsync -a --delete /tmp/upstream-template/tests/ tests/
+          fi
+          for f in requirements.txt config.example.toml README.md LICENSE .gitignore; do
+            if [ -f "/tmp/upstream-template/${f}" ]; then
+              cp "/tmp/upstream-template/${f}" "${f}"
+            fi
+          done
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if ! diff -rq /tmp/upstream-template/.github/workflows .github/workflows >/dev/null 2>&1; then
+            echo "workflow_diff=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflow_diff=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python for verification
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Verify synced code with offline unit tests
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m pip install -r requirements.txt
+          PYTHONPATH=src python -m unittest discover -s tests -v
+
+      - name: Commit template updates or keepalive commit
+        id: commit
+        env:
+          CHANGED: ${{ steps.sync.outputs.changed || 'false' }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha || '' }}
+          WORKFLOW_DIFF: ${{ steps.sync.outputs.workflow_diff || 'false' }}
+          FORCE_KEEPALIVE: ${{ inputs.force_keepalive || 'false' }}
+          KEEPALIVE_DAYS: "45"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$CHANGED" = "true" ]; then
+            git add -- src tests requirements.txt config.example.toml README.md LICENSE .gitignore
+            git commit -m "chore: sync template updates (LLL0u1s/UCAS-Course-Schedule@${UPSTREAM_SHA})"
+            git push origin HEAD
+            {
+              echo "## 模板代码同步完成"
+              echo ""
+              echo "- 已将 \`LLL0u1s/UCAS-Course-Schedule\`（\`${UPSTREAM_SHA}\`）的最新代码与文档同步至本仓库。"
+              echo "- 所有离线单元测试均已通过，同时已刷新定时任务 60 天活跃周期。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            LAST_TS=$(git log -1 --format=%ct)
+            NOW_TS=$(date +%s)
+            AGE_DAYS=$(( (NOW_TS - LAST_TS) / 86400 ))
+            if [ "$AGE_DAYS" -ge "$KEEPALIVE_DAYS" ] || [ "$FORCE_KEEPALIVE" = "true" ]; then
+              git commit --allow-empty -m "chore: keep scheduled workflows active [skip ci]"
+              git push origin HEAD
+              {
+                echo "## 定时任务保活完成"
+                echo ""
+                echo "- 模板代码无新变化；距上次提交已过 ${AGE_DAYS} 天（阈值 ${KEEPALIVE_DAYS} 天），已推送空提交防止 GitHub 60 天后自动停用定时课表同步。"
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              {
+                echo "## 已是最新状态"
+                echo ""
+                echo "- 模板代码无新变化，且距上次提交仅 ${AGE_DAYS} 天（< ${KEEPALIVE_DAYS} 天），本次无需推送提交。"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$WORKFLOW_DIFF" = "true" ]; then
+            {
+              echo ""
+              echo "> [!NOTE]"
+              echo "> 检测到上游模板的 \`.github/workflows/\` 存在新改动。受 GitHub 默认 \`GITHUB_TOKEN\` 权限限制，工作流文件不会自动覆盖；一般不影响日常运行（\`sync-schedule.yml\` 每次运行时已自动加载上游最新 \`src/\` 代码），如需新工作流特性可按需手动同步。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep scheduled workflows enabled via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow enable sync-schedule.yml 2>/dev/null || true
+          gh workflow enable sync-template.yml 2>/dev/null || true
