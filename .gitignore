@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+config.toml
+*.ics
+_site/
+tmp/
+.pytest_cache/

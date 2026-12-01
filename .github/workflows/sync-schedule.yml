@@ -1,0 +1,236 @@
+name: Sync UCAS Course Schedule
+
+on:
+  schedule:
+    # 每日北京时间 22:00（UTC 14:00）自动同步一次
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "强制重新发布 Pages / Secret Gist（即使课表未变化）"
+        type: boolean
+        default: true
+      alarm_minutes:
+        description: "课前提醒分钟数（default=跟随仓库变量 ALARM_MINUTES；0=不提醒；15=提前15分钟）"
+        type: choice
+        default: "default"
+        options:
+          - "default"
+          - "0"
+          - "15"
+      start_date:
+        description: "可选：覆盖查询开始日期 YYYY-MM-DD（留空=动态滚动窗口，可用于补录历史课表）"
+        type: string
+        default: ""
+      end_date:
+        description: "可选：覆盖查询结束日期 YYYY-MM-DD（留空=动态滚动窗口）"
+        type: string
+        default: ""
+      preserve_history:
+        description: "保留早于当前查询窗口的历史课程（关闭可重置历史）"
+        type: boolean
+        default: true
+      allow_empty:
+        description: "允许 0 门课程覆盖非空历史快照（慎用）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "ucas-course-schedule-sync"
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_pages: ${{ steps.build.outputs.deploy_pages }}
+    steps:
+      - name: Check required Secrets
+        id: check
+        env:
+          UCAS_USERNAME: ${{ secrets.UCAS_USERNAME }}
+          UCAS_PASSWORD: ${{ secrets.UCAS_PASSWORD }}
+          ICS_SECRET_PATH: ${{ secrets.ICS_SECRET_PATH }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: |
+          if [ -z "$UCAS_USERNAME" ] || [ -z "$UCAS_PASSWORD" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## 尚未配置 UCAS 登录凭据"
+              echo ""
+              echo "未检测到 \`UCAS_USERNAME\` 或 \`UCAS_PASSWORD\` Secret，本次运行已自动跳过。"
+              echo "如果你刚通过 Template 或 Fork 创建了本仓库，请先按 README 配置 Secrets 后再次手动触发。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ -z "$ICS_SECRET_PATH" ] && { [ -z "$GIST_ID" ] || [ -z "$GIST_TOKEN" ]; }; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## 尚未配置发布目标"
+              echo ""
+              echo "请至少配置以下一种托管方式："
+              echo "- **GitHub Pages 模式**：设置 \`ICS_SECRET_PATH\` Secret，并在 Settings → Pages 将 Source 设为 **GitHub Actions**。"
+              echo "- **Secret Gist 模式（适合 GitHub Free 私有仓库）**：设置 \`GIST_ID\` 与 \`GIST_TOKEN\` Secrets。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect repository visibility
+        id: repo
+        if: steps.check.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IS_PRIVATE=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.private' 2>/dev/null || echo "false")
+          if [ "$IS_PRIVATE" = "true" ]; then
+            echo "is_private=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_private=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout main
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        if: steps.check.outputs.ready == 'true'
+        run: python -m pip install -r requirements.txt
+
+      - name: Load previous schedule snapshot from state branch
+        if: steps.check.outputs.ready == 'true'
+        env:
+          STATE_PASS: ${{ secrets.STATE_ENCRYPTION_KEY || secrets.ICS_SECRET_PATH || secrets.GIST_ID }}
+        run: |
+          if git fetch --depth=1 origin state 2>/dev/null; then
+            if git show FETCH_HEAD:schedule.json > /tmp/prev_schedule.json 2>/dev/null; then
+              echo "Loaded plaintext snapshot from state branch."
+            elif git show FETCH_HEAD:schedule.json.enc > /tmp/prev_schedule.json.enc 2>/dev/null; then
+              if [ -n "$STATE_PASS" ] && openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+                -in /tmp/prev_schedule.json.enc -out /tmp/prev_schedule.json -pass env:STATE_PASS 2>/dev/null; then
+                echo "Loaded encrypted snapshot from state branch."
+              else
+                echo "警告：无法解密历史快照，将按首次同步重新生成。" >&2
+                rm -f /tmp/prev_schedule.json
+              fi
+            fi
+          fi
+
+      - name: Fetch UCAS schedule and build ICS
+        id: build
+        if: steps.check.outputs.ready == 'true'
+        env:
+          PYTHONPATH: src
+          UCAS_USERNAME: ${{ secrets.UCAS_USERNAME }}
+          UCAS_PASSWORD: ${{ secrets.UCAS_PASSWORD }}
+          ICS_SECRET_PATH: ${{ secrets.ICS_SECRET_PATH }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_FILENAME: ${{ vars.GIST_FILENAME }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          CALENDAR_NAME: ${{ vars.CALENDAR_NAME }}
+          SCHEDULE_START_DATE: ${{ inputs.start_date != '' && inputs.start_date || vars.SCHEDULE_START_DATE }}
+          SCHEDULE_END_DATE: ${{ inputs.end_date != '' && inputs.end_date || vars.SCHEDULE_END_DATE }}
+          ALARM_MINUTES: ${{ inputs.alarm_minutes != '' && inputs.alarm_minutes != 'default' && inputs.alarm_minutes || vars.ALARM_MINUTES }}
+          HISTORY_RETENTION_DAYS: ${{ vars.HISTORY_RETENTION_DAYS }}
+        run: |
+          ARGS=(
+            --site-dir _site
+            --snapshot-out /tmp/new_schedule.json
+            --summary-out "$GITHUB_STEP_SUMMARY"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -f /tmp/prev_schedule.json ]; then
+            ARGS+=(--previous-snapshot /tmp/prev_schedule.json)
+          fi
+          if [ "${{ inputs.force_deploy }}" = "true" ]; then
+            ARGS+=(--force-deploy)
+          fi
+          if [ "${{ inputs.allow_empty }}" = "true" ]; then
+            ARGS+=(--allow-empty)
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.preserve_history }}" = "false" ]; then
+            ARGS+=(--no-preserve-history)
+          fi
+          if [ "${{ steps.repo.outputs.is_private }}" != "true" ]; then
+            ARGS+=(--redact-logs)
+          fi
+          python -m ucas_schedule "${ARGS[@]}"
+
+      - name: Note skipped deployment when unchanged
+        if: steps.check.outputs.ready == 'true' && steps.build.outputs.save_state != 'true'
+        run: echo "课表和配置均无变化，跳过重复发布。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Pages
+        if: steps.check.outputs.ready == 'true' && steps.build.outputs.deploy_pages == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: steps.check.outputs.ready == 'true' && steps.build.outputs.deploy_pages == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Persist schedule snapshot to state branch
+        if: steps.check.outputs.ready == 'true' && steps.build.outputs.save_state == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRIVATE: ${{ steps.repo.outputs.is_private }}
+          STATE_PASS: ${{ secrets.STATE_ENCRYPTION_KEY || secrets.ICS_SECRET_PATH || secrets.GIST_ID }}
+        run: |
+          if [ -f /tmp/new_schedule.json ]; then
+            rm -rf /tmp/state-repo
+            mkdir -p /tmp/state-repo
+            cd /tmp/state-repo
+            git init -q
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if git fetch --depth=1 origin state 2>/dev/null; then
+              git checkout -q -b state FETCH_HEAD
+            else
+              git checkout -q --orphan state
+            fi
+
+            if [ "$IS_PRIVATE" = "true" ]; then
+              cp /tmp/new_schedule.json schedule.json
+              git rm -q --ignore-unmatch schedule.json.enc
+              git add schedule.json
+            else
+              openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+                -in /tmp/new_schedule.json -out schedule.json.enc -pass env:STATE_PASS
+              git rm -q --ignore-unmatch schedule.json
+              git add schedule.json.enc
+            fi
+
+            if [ -n "$(git status --porcelain)" ]; then
+              git commit -q -m "chore: update schedule snapshot [skip ci]"
+              git push -q origin state
+            fi
+          fi
+
+  deploy-pages:
+    needs: sync
+    if: needs.sync.outputs.deploy_pages == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
