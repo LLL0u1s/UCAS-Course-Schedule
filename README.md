@@ -20,6 +20,19 @@
 
 ---
 
+## AI Agent 一句话自动配置（最省事）
+
+如果你正在使用支持终端工具的 AI Agent（如 **Claude Code**、**Codex**、**Cursor**、**Antigravity** 等），且本机已安装并登录 GitHub CLI（`gh auth login`），直接复制下面这段话发给 Agent，即可全程自动完成私有仓库创建、方案匹配、配置与首次同步验证：
+
+```text
+使用此模板 https://github.com/LLL0u1s/UCAS-Course-Schedule ，帮我配置我自己私有的课表日历订阅：请先读取仓库 README，根据我的 GitHub 账号类型选择最合适的私有托管方案（GitHub Pro/学生包用私有仓库 + GitHub Pages，Free 用私有仓库 + Secret Gist），通过 gh CLI 创建或更新私有仓库、引导我安全配置凭据与可选的课前提醒/变动推送、触发首次同步并验证部署，最后把可直接订阅的日历链接发给我。
+```
+
+> [!TIP]
+> 如果不希望在对话中直接输入学号与密码，可让 Agent 建好私有仓库后停下，自行在仓库 `Settings → Secrets and variables → Actions`（或本地终端 `gh secret set`）录入 `UCAS_USERNAME` 与 `UCAS_PASSWORD`，再让 Agent 继续触发同步和验证。手动部署请直接看下方分步教程。
+
+---
+
 ## 第一步：选择适合你的部署方式（必看）
 
 所有方案的**功能完全一致**（历史保留、提醒、推送、日历订阅 100% 相同），区别仅在于你的 GitHub 账号类型与隐私需求：
